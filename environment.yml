@@ -1,0 +1,19 @@
+name: great-lakes-smoke
+channels:
+  - conda-forge
+dependencies:
+  - python=3.11
+  - numpy
+  - pandas
+  - scipy
+  - xarray
+  - netcdf4
+  - dask
+  - matplotlib
+  - cartopy
+  - jupyter
+  - ipykernel
+  - pytest
+  - pip
+  - pip:
+      - earthaccess
