@@ -127,3 +127,100 @@ def test_percentile_rank_normal_case():
 def test_percentile_rank_empty_sample_raises():
     with pytest.raises(ValueError):
         at.percentile_rank(1.0, [])
+
+
+# --- climatology_for --------------------------------------------------------
+
+def test_climatology_for_matches_dates():
+    years = list(range(2010, 2024))
+    values = {y: float(y - 2009) for y in range(2010, 2023)}
+    values[2023] = 20.0
+    da = make_daily_series(years, values)
+    clim = at.daily_climatology(da, base_years=range(2010, 2023))
+    june_2023 = da.sel(time=slice("2023-06-01", "2023-06-30"))
+    ref = at.climatology_for(june_2023, clim)
+    assert ref["mean"].sizes["time"] == 30
+    np.testing.assert_allclose(ref["mean"].values, 7.0)
+
+
+def test_climatology_for_missing_date_raises():
+    years = [2010, 2011]
+    da = make_daily_series(years, {2010: 1.0, 2011: 2.0})
+    clim = at.daily_climatology(da, base_years=years).sel(monthday=["06-15"])
+    with pytest.raises(KeyError):
+        at.climatology_for(da.sel(time=slice("2011-06-14", "2011-06-16")), clim)
+
+
+# --- regional_mean ----------------------------------------------------------
+
+def test_regional_mean_latitude_weighting_known_answer():
+    """Rows at 0 and 60 degrees (weights 1 and 0.5) with values 0 and 10 -> 10/3."""
+    da = xr.DataArray(
+        np.array([[0.0, 0.0], [10.0, 10.0]]),
+        dims=("lat", "lon"),
+        coords={"lat": [0.0, 60.0], "lon": [-90.0, -80.0]},
+    )
+    np.testing.assert_allclose(at.regional_mean(da).values, 10.0 / 3.0)
+
+
+def test_regional_mean_requires_lat_lon():
+    da = xr.DataArray(np.arange(4.0), dims="time")
+    with pytest.raises(ValueError):
+        at.regional_mean(da)
+
+
+def test_regional_mean_vectorized_over_time():
+    da = make_daily_series([2023], {2023: 5.0}).sel(time=slice("2023-06-01", "2023-06-10"))
+    result = at.regional_mean(da)
+    assert result.dims == ("time",)
+    np.testing.assert_allclose(result.values, 5.0)
+
+
+# --- month_mean_by_year -----------------------------------------------------
+
+def test_month_mean_by_year_normal_case():
+    da = make_daily_series([2021, 2022], {2021: 1.0, 2022: 3.0})
+    result = at.month_mean_by_year(da, 6)
+    assert list(result["year"].values) == [2021, 2022]
+    np.testing.assert_allclose(result.isel(lat=0, lon=0).values, [1.0, 3.0])
+
+
+def test_month_mean_by_year_bad_month_raises():
+    da = make_daily_series([2021], {2021: 1.0})
+    with pytest.raises(ValueError):
+        at.month_mean_by_year(da, 13)
+
+
+def test_month_mean_by_year_empty_month_raises():
+    da = make_daily_series([2021], {2021: 1.0}).sel(time=slice("2021-01-01", "2021-03-31"))
+    with pytest.raises(ValueError):
+        at.month_mean_by_year(da, 6)
+
+
+# --- single_obs_t_test ------------------------------------------------------
+
+def test_single_obs_t_test_known_answer():
+    """Sample [1, 2, 3]: mean 2, sd 1, n 3. For df=2, sf(t) = 0.5 * (1 - t / sqrt(2 + t^2))."""
+    t_stat, p_value = at.single_obs_t_test(2.0, [1, 2, 3], alternative="two-sided")
+    np.testing.assert_allclose(t_stat, 0.0, atol=1e-12)
+    np.testing.assert_allclose(p_value, 1.0)
+
+    value = 2.0 + np.sqrt(4.0 / 3.0)  # gives t = 1
+    t_stat, p_value = at.single_obs_t_test(value, [1, 2, 3], alternative="greater")
+    np.testing.assert_allclose(t_stat, 1.0)
+    np.testing.assert_allclose(p_value, 0.5 * (1 - 1 / np.sqrt(3)))
+
+
+def test_single_obs_t_test_bad_inputs_raise():
+    with pytest.raises(ValueError):
+        at.single_obs_t_test(1.0, [5.0])  # too few values
+    with pytest.raises(ValueError):
+        at.single_obs_t_test(1.0, [2.0, 2.0, 2.0])  # no variation
+    with pytest.raises(ValueError):
+        at.single_obs_t_test(1.0, [1, 2, 3], alternative="less")
+
+
+def test_single_obs_t_test_vectorized_values():
+    t_stat, p_value = at.single_obs_t_test(np.array([0.0, 2.0, 10.0]), [1, 2, 3])
+    assert t_stat.shape == (3,) and p_value.shape == (3,)
+    assert p_value[0] > p_value[1] > p_value[2]  # larger value -> smaller p

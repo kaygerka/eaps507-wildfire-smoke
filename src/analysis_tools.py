@@ -6,6 +6,7 @@ xarray objects with ``time``, ``lat`` and ``lon`` dimensions.
 
 import numpy as np
 import xarray as xr
+from scipy import stats
 
 # Variables needed to derive surface PM2.5 from MERRA-2 aerosol species.
 PM25_VARIABLES = ["DUSMASS25", "SSSMASS25", "BCSMASS", "OCSMASS", "SO4SMASS"]
@@ -161,6 +162,32 @@ def daily_climatology(da, base_years):
     return xr.Dataset({"mean": grouped.mean("time"), "std": grouped.std("time")})
 
 
+def climatology_for(da, clim):
+    """Look up the climatological mean and standard deviation for each date of ``da``.
+
+    Parameters
+    ----------
+    da : xarray.DataArray
+        Daily data whose dates select the climatology entries.
+    clim : xarray.Dataset
+        Output of :func:`daily_climatology`.
+
+    Returns
+    -------
+    xarray.Dataset
+        Variables ``mean`` and ``std`` on the same ``time`` axis as ``da``.
+
+    Raises
+    ------
+    KeyError
+        If ``da`` contains a calendar date that is not in ``clim``.
+    """
+    key = _month_day(da)
+    mean = clim["mean"].sel(monthday=key).drop_vars("monthday")
+    std = clim["std"].sel(monthday=key).drop_vars("monthday")
+    return xr.Dataset({"mean": mean, "std": std})
+
+
 def compute_anomaly(da, clim):
     """Compute anomalies and z-scores relative to a daily climatology.
 
@@ -177,13 +204,67 @@ def compute_anomaly(da, clim):
         Variables ``anomaly`` (same units as ``da``) and ``zscore``
         (unitless; NaN where the baseline standard deviation is zero).
     """
-    key = _month_day(da)
-    mean = clim["mean"].sel(monthday=key).drop_vars("monthday")
-    std = clim["std"].sel(monthday=key).drop_vars("monthday")
-
-    anomaly = da - mean
-    zscore = anomaly / std.where(std > 0)
+    ref = climatology_for(da, clim)
+    anomaly = da - ref["mean"]
+    zscore = anomaly / ref["std"].where(ref["std"] > 0)
     return xr.Dataset({"anomaly": anomaly, "zscore": zscore})
+
+
+def regional_mean(da, bbox=None):
+    """Area-weighted (cos latitude) mean over lat and lon.
+
+    Parameters
+    ----------
+    da : xarray.DataArray
+        Data with ``lat`` and ``lon`` dimensions.
+    bbox : tuple of float, optional
+        ``(lon_min, lon_max, lat_min, lat_max)``. If given, the data are
+        subset to this box first; otherwise the whole grid is used.
+
+    Returns
+    -------
+    xarray.DataArray
+        The weighted mean, with ``lat`` and ``lon`` removed.
+
+    Raises
+    ------
+    ValueError
+        If ``da`` has no ``lat`` or ``lon`` dimension.
+    """
+    if "lat" not in da.dims or "lon" not in da.dims:
+        raise ValueError("da must have 'lat' and 'lon' dimensions")
+    if bbox is not None:
+        da = subset_region(da, bbox)
+    weights = np.cos(np.deg2rad(da["lat"]))
+    return da.weighted(weights).mean(("lat", "lon"))
+
+
+def month_mean_by_year(da, month):
+    """Mean of one calendar month for each year.
+
+    Parameters
+    ----------
+    da : xarray.DataArray
+        Daily data with a ``time`` dimension.
+    month : int
+        Calendar month, 1-12 (6 = June).
+
+    Returns
+    -------
+    xarray.DataArray
+        Monthly means with a ``year`` dimension.
+
+    Raises
+    ------
+    ValueError
+        If ``month`` is not 1-12 or ``da`` has no data in that month.
+    """
+    if not 1 <= month <= 12:
+        raise ValueError(f"month must be 1-12, got {month}")
+    selected = da.sel(time=da["time"].dt.month == month)
+    if selected.sizes["time"] == 0:
+        raise ValueError(f"No data found for month {month}")
+    return selected.groupby("time.year").mean("time")
 
 
 def percentile_rank(value, sample):
@@ -213,3 +294,50 @@ def percentile_rank(value, sample):
     if sample.size == 0:
         raise ValueError("sample must contain at least one value")
     return float(100.0 * np.mean(sample <= value))
+
+
+def single_obs_t_test(value, sample, alternative="greater"):
+    """Test whether one new observation is unusual compared with a sample.
+
+    This is the prediction-interval t-test:
+    ``t = (value - mean) / (s * sqrt(1 + 1/n))`` with ``n - 1`` degrees of
+    freedom, where ``mean`` and ``s`` are the sample mean and standard
+    deviation (ddof=1). It assumes the sample values are roughly normal and
+    independent (here: one value per baseline year).
+
+    Parameters
+    ----------
+    value : float or array-like
+        The observation(s) to test, e.g. the June 2023 mean.
+    sample : array-like of float
+        The baseline values, e.g. June means for 2010-2022.
+    alternative : {"greater", "two-sided"}
+        ``"greater"`` tests whether ``value`` is larger than the baseline.
+
+    Returns
+    -------
+    t_stat, p_value : numpy.ndarray
+        Same shape as ``value``.
+
+    Raises
+    ------
+    ValueError
+        If ``sample`` has fewer than 2 values or no variation, or if
+        ``alternative`` is not recognized.
+    """
+    if alternative not in ("greater", "two-sided"):
+        raise ValueError(f"Unknown alternative: {alternative!r}")
+    sample = np.asarray(sample, dtype=float)
+    if sample.size < 2:
+        raise ValueError("sample must contain at least 2 values")
+    sd = sample.std(ddof=1)
+    if sd == 0:
+        raise ValueError("sample has no variation")
+
+    n = sample.size
+    t_stat = (np.asarray(value, dtype=float) - sample.mean()) / (sd * np.sqrt(1 + 1 / n))
+    if alternative == "greater":
+        p_value = stats.t.sf(t_stat, df=n - 1)
+    else:
+        p_value = 2 * stats.t.sf(np.abs(t_stat), df=n - 1)
+    return t_stat, p_value
